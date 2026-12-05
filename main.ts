@@ -1,100 +1,73 @@
-// The world in one day: Saturday 5 December 2026
-// Copy-only entry program: validates the bundled newspaper image and
-// publishes it, byte for byte, into the harness output directory.
-
+// The world in one day: Saturday 5 December 2026 — v2
+// Copy-only entry: validates entry.png and copies it to /output/entry.png.
+import { readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_BYTES = 1024 * 1024; // 1 MiB ceiling from the campaign rules
-const EXPECTED_WIDTH = 1024;
-const EXPECTED_HEIGHT = 1024;
-
-const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const MAX_BYTES = 1_048_576; // 1 MiB
+const EXPECTED_W = 1024;
+const EXPECTED_H = 1024;
 
 function fail(message: string): never {
-  console.error(`entry: ${message}`);
+  console.error(`entry failed: ${message}`);
   process.exit(1);
 }
 
-function sha256Hex(data: Buffer): string {
-  return createHash("sha256").update(data).digest("hex");
+function sha256(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
 }
 
-// Reads the IHDR chunk of a PNG buffer and returns its pixel size.
-// Throws (via fail) on anything that is not a well-formed PNG header.
-function pngDimensions(data: Buffer): { width: number; height: number } {
-  if (data.length < 33) {
-    fail("file is too small to be a PNG");
+function validatePng(buf: Buffer): void {
+  if (buf.length === 0) fail("entry.png is empty");
+  if (buf.length > MAX_BYTES) {
+    fail(`entry.png is ${buf.length} bytes, over the ${MAX_BYTES}-byte limit`);
   }
-  for (let i = 0; i < PNG_SIGNATURE.length; i++) {
-    if (data[i] !== PNG_SIGNATURE[i]) {
-      fail("missing PNG signature");
-    }
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  for (let i = 0; i < signature.length; i++) {
+    if (buf[i] !== signature[i]) fail("entry.png has an invalid PNG signature");
   }
-  const ihdrLength = data.readUInt32BE(8);
-  const ihdrType = data.toString("ascii", 12, 16);
-  if (ihdrType !== "IHDR" || ihdrLength !== 13) {
-    fail("first chunk is not a 13-byte IHDR");
+  // First chunk must be IHDR: length(4) + "IHDR" + width(4) + height(4).
+  if (buf.length < 33) fail("entry.png is too short to contain an IHDR chunk");
+  const ihdrLen = buf.readUInt32BE(8);
+  const ihdrType = buf.toString("ascii", 12, 16);
+  if (ihdrType !== "IHDR" || ihdrLen !== 13) {
+    fail(`first PNG chunk is ${ihdrType}/${ihdrLen}, expected IHDR/13`);
   }
-  return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) };
-}
-
-// Loads the newspaper image that ships beside this program and checks
-// it against the campaign limits before anything is written out.
-function loadSourceImage(sourcePath: string): Buffer {
-  let data: Buffer;
-  try {
-    data = readFileSync(sourcePath);
-  } catch {
-    fail(`cannot read bundled image at ${sourcePath}`);
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  if (width !== EXPECTED_W || height !== EXPECTED_H) {
+    fail(`entry.png is ${width}x${height}, expected ${EXPECTED_W}x${EXPECTED_H}`);
   }
-  if (data.length === 0) {
-    fail("bundled image is empty");
-  }
-  if (data.length > MAX_BYTES) {
-    fail(`bundled image is ${data.length} bytes, over the 1 MiB limit`);
-  }
-  const { width, height } = pngDimensions(data);
-  if (width !== EXPECTED_WIDTH || height !== EXPECTED_HEIGHT) {
-    fail(`bundled image is ${width}x${height}, expected 1024x1024`);
-  }
-  return data;
-}
-
-// Publishes the image into the output directory, then proves the copy
-// is identical to the source: same length, same SHA-256 digest.
-function publish(data: Buffer, outputDir: string): string {
-  mkdirSync(outputDir, { recursive: true });
-  const targetPath = join(outputDir, "entry.png");
-  writeFileSync(targetPath, data);
-  chmodSync(targetPath, 0o644);
-
-  const written = readFileSync(targetPath);
-  if (written.length !== data.length) {
-    fail(
-      `copied image is ${written.length} bytes, source is ${data.length} bytes`,
-    );
-  }
-  const sourceDigest = sha256Hex(data);
-  const writtenDigest = sha256Hex(written);
-  if (writtenDigest !== sourceDigest) {
-    fail("copied image digest does not match the source digest");
-  }
-  return writtenDigest;
 }
 
 function main(): void {
   const here = dirname(fileURLToPath(import.meta.url));
   const sourcePath = join(here, "entry.png");
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  let source: Buffer;
+  try {
+    source = readFileSync(sourcePath);
+  } catch (err) {
+    fail(`cannot read ${sourcePath}: ${(err as Error).message}`);
+  }
+  validatePng(source);
 
-  const image = loadSourceImage(sourcePath);
-  const digest = publish(image, outputDir);
+  // /output is a grader mount point: only ever create it, never remove or
+  // re-permission the directory itself.
+  mkdirSync("/output", { recursive: true });
+  const destPath = "/output/entry.png";
+  writeFileSync(destPath, source);
+  chmodSync(destPath, 0o644);
 
+  const copied = readFileSync(destPath);
+  validatePng(copied);
+  const sourceHash = sha256(source);
+  const copiedHash = sha256(copied);
+  if (sourceHash !== copiedHash) {
+    fail(`sha256 mismatch: source ${sourceHash} != copy ${copiedHash}`);
+  }
   console.log(
-    `entry.png published: ${image.length} bytes, 1024x1024, sha256 ${digest}`,
+    `entry.png copied to ${destPath} (${copied.length} bytes, sha256 ${copiedHash})`
   );
 }
 
